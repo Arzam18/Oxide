@@ -1,0 +1,190 @@
+name: Oxide Android ARM64 NEON
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'resources/oxide-v5.bin'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/android.yml'
+      - 'README.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oxide-android-arm64-neon-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_NDK_VERSION: '27.2.12479018'
+  ANDROID_API: '24'
+  OXIDE_SOURCE_COMMIT: 'aaf0956640db2672b373918b6ff515e91b569872'
+  OXIDE_NETWORK_SIZE: '18883648'
+
+jobs:
+  build-android-arm64:
+    name: Build Oxide 3.0.0 Android ARM64 NEON
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout Oxide source
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable and Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: rustfmt
+
+      - name: Download and validate the official Oxide v5 network
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p resources
+          NETWORK='resources/oxide-v5.bin'
+          NETWORK_URL="https://raw.githubusercontent.com/Miguevrgo/Oxide/${OXIDE_SOURCE_COMMIT}/resources/oxide-v5.bin"
+
+          # The uploaded source archive omits the large network file. Fetch the
+          # exact asset from the immutable upstream v3.0.0 source commit.
+          curl --fail --location --retry 3 --retry-all-errors --connect-timeout 20 \
+            "${NETWORK_URL}" -o "${NETWORK}"
+
+          actual_size="$(stat -c '%s' "${NETWORK}")"
+          if [[ "${actual_size}" != "${OXIDE_NETWORK_SIZE}" ]]; then
+            echo "Oxide v5 NNUE size mismatch: got ${actual_size}, expected ${OXIDE_NETWORK_SIZE}" >&2
+            exit 1
+          fi
+          sha256sum "${NETWORK}" | tee "${RUNNER_TEMP}/oxide-network-sha256.txt"
+          echo "Verified Oxide v5 NNUE size: ${actual_size} bytes"
+
+      - name: Run host tests and baseline benchmark
+        shell: bash
+        env:
+          RUSTFLAGS: '-C target-cpu=native'
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -- --nocapture
+          cargo build --release --locked
+          printf 'uci\nisready\nquit\n' | ./target/release/oxide > "${RUNNER_TEMP}/oxide-host-uci.txt"
+          grep -Fq 'id name Oxide 3.0.0' "${RUNNER_TEMP}/oxide-host-uci.txt"
+          grep -Fq 'uciok' "${RUNNER_TEMP}/oxide-host-uci.txt"
+          grep -Fq 'readyok' "${RUNNER_TEMP}/oxide-host-uci.txt"
+          ./target/release/oxide bench > "${RUNNER_TEMP}/oxide-host-bench.txt"
+          grep -Fq 'Results for bench:' "${RUNNER_TEMP}/oxide-host-bench.txt"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # The retired SDK package "tools" is intentionally not requested.
+          packages: platform-tools
+
+      - name: Install Android NDK r27c
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK path was not provided}}"
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "ndk;${ANDROID_NDK_VERSION}"
+
+          NDK_ROOT="${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}"
+          TOOLCHAIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          LINKER="${TOOLCHAIN}/aarch64-linux-android${ANDROID_API}-clang"
+          test -x "${LINKER}"
+          echo "ANDROID_NDK_HOME=${NDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${LINKER}" >> "${GITHUB_ENV}"
+
+      - name: Verify Android compiler selects baseline ARM64 NEON
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="${TOOLCHAIN}/aarch64-linux-android${ANDROID_API}-clang"
+          MACROS="$(printf '' | "${CC}" -march=armv8-a+simd -dM -E -x c -)"
+          grep -q '^#define __aarch64__ 1$' <<< "${MACROS}"
+          grep -Eq '^#define __ARM_NEON(_+)? 1$' <<< "${MACROS}"
+          "${CC}" --version | sed -n '1p'
+          echo "Verified AArch64 Android API ${ANDROID_API}, ARMv8-A NEON"
+
+      - name: Cross-compile Oxide Android ARM64 NEON
+        shell: bash
+        env:
+          RUSTFLAGS: >-
+            -C target-cpu=generic
+            -C target-feature=+neon
+            -C link-arg=-Wl,-z,max-page-size=16384
+            -C link-arg=-Wl,-z,common-page-size=16384
+        run: |
+          set -euo pipefail
+          cargo test --release --locked --target aarch64-linux-android --no-run
+          cargo build --release --locked --target aarch64-linux-android
+          test -s target/aarch64-linux-android/release/oxide
+
+      - name: Verify Android ELF and generated NEON instructions
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF="${TOOLCHAIN}/llvm-readelf"
+          OBJDUMP="${TOOLCHAIN}/llvm-objdump"
+          BIN='target/aarch64-linux-android/release/oxide'
+
+          file "${BIN}"
+          "${READELF}" -h "${BIN}" | tee "${RUNNER_TEMP}/oxide-elf-header.txt"
+          grep -q 'AArch64' "${RUNNER_TEMP}/oxide-elf-header.txt"
+          grep -Eq 'Type:[[:space:]]+DYN' "${RUNNER_TEMP}/oxide-elf-header.txt"
+
+          "${READELF}" -lW "${BIN}" | tee "${RUNNER_TEMP}/oxide-elf-program-headers.txt"
+          grep -Fq '/system/bin/linker64' "${RUNNER_TEMP}/oxide-elf-program-headers.txt"
+          export READELF BIN
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+          output = subprocess.check_output(
+              [os.environ['READELF'], '-lW', os.environ['BIN']], text=True
+          )
+          loads = [
+              line.split()
+              for line in output.splitlines()
+              if line.lstrip().startswith('LOAD ')
+          ]
+          if not loads:
+              raise SystemExit('No PT_LOAD segments found')
+          alignments = [int(fields[-1], 16) for fields in loads]
+          if any(value < 0x4000 for value in alignments):
+              raise SystemExit(f'PT_LOAD alignment below 16 KiB: {alignments}')
+          print(f'Verified {len(loads)} PT_LOAD segments at 16 KiB or greater')
+          PY
+
+          "${READELF}" -dW "${BIN}" | tee "${RUNNER_TEMP}/oxide-elf-dynamic.txt"
+          if grep -Eiq 'libc\+\+_shared|libstdc\+\+\.so' "${RUNNER_TEMP}/oxide-elf-dynamic.txt"; then
+            echo 'Unexpected shared C++ runtime dependency' >&2
+            exit 1
+          fi
+
+          "${OBJDUMP}" -d "${BIN}" > "${RUNNER_TEMP}/oxide-disassembly.txt"
+          if ! grep -Eiq '\b(add|sub|smax|smin|mul|smull|smull2|addv)[[:space:]]+v[0-9]+' "${RUNNER_TEMP}/oxide-disassembly.txt"; then
+            echo 'Expected AArch64 NEON vector instructions were not found' >&2
+            exit 1
+          fi
+          echo 'Verified ARM64 NEON instructions in the Oxide executable'
+
+      - name: Record engine and NNUE checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum target/aarch64-linux-android/release/oxide resources/oxide-v5.bin
+
+      - name: Upload engine-only Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Oxide-3.0.0-Android-ARM64-NEON
+          path: target/aarch64-linux-android/release/oxide
+          if-no-files-found: error
+          retention-days: 30
