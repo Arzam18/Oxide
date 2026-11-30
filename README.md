@@ -34,6 +34,16 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 
 The binary will be at `./target/release/oxide`.
 
+### Android ARM64 NEON
+
+An Android ARM64 NEON build is available through the GitHub Actions workflow at
+`.github/workflows/android.yml`. It targets Android API 24 with baseline ARMv8-A
+NEON and does not require DotProd. The workflow fetches the official Oxide v5
+network from the pinned v3.0.0 upstream commit before compiling.
+
+For a manual build, place `oxide-v5.bin` in `resources/` before running Cargo;
+see [`resources/README.md`](resources/README.md) for the pinned network URL.
+
 ### Run
 
 Start the engine in UCI mode:

@@ -1,0 +1,11 @@
+Oxide 3.0.0 Android ARM64 NEON port
+
+- Added AArch64 NEON accumulator update_multi implementation.
+- Added AArch64 NEON NNUE output flatten implementation.
+- Preserved existing x86_64 AVX2 and AVX-512/VNNI implementations.
+- Added portable scalar fallbacks for non-x86/non-AArch64 targets.
+- Added scalar-reference equivalence tests for output flattening and accumulator updates.
+- Added Android NDK r27c/API 24 workflow with ARMv8-A NEON, PIE, and 16 KiB ELF alignment.
+- Workflow fetches the official v5 network from the immutable upstream v3.0.0 source commit.
+- No search, move-generation, UCI, or evaluation-network architecture behavior was intentionally changed.
+- No SDOT/UDOT requirement was added.
