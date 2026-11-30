@@ -1,4 +1,7 @@
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
 
 // Square: 0-63
 // Piece: Pawn = 0, Knight = 1, Bishop = 2, Rook = 3, Queen = 4, King = 5
@@ -77,7 +80,7 @@ pub struct Accumulator {
 }
 
 impl Accumulator {
-    #[cfg(not(target_feature = "avx512f"))]
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx512f")))]
     #[inline]
     pub fn update_multi(&mut self, adds: &[u16], subs: &[u16]) {
         const REGS: usize = 8;
@@ -116,7 +119,7 @@ impl Accumulator {
         }
     }
 
-    #[cfg(target_feature = "avx512f")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
     #[inline]
     pub fn update_multi(&mut self, adds: &[u16], subs: &[u16]) {
         const REGS: usize = 8;
@@ -154,6 +157,69 @@ impl Accumulator {
             }
         }
     }
+
+    // AArch64 has Advanced SIMD (NEON) as part of the baseline architecture.
+    // Keep this path separate from the x86-only AVX2/AVX-512 implementations.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    pub fn update_multi(&mut self, adds: &[u16], subs: &[u16]) {
+        const PER: usize = 32;
+        const LANES: usize = 8;
+        const ITERATIONS: usize = HL_SIZE / PER;
+
+        unsafe {
+            for i in 0..ITERATIONS {
+                let offset = i * PER;
+                let ptr = self.vals.as_ptr().add(offset);
+                let mut regs = [
+                    vld1q_s16(ptr),
+                    vld1q_s16(ptr.add(LANES)),
+                    vld1q_s16(ptr.add(2 * LANES)),
+                    vld1q_s16(ptr.add(3 * LANES)),
+                ];
+
+                for &add in adds {
+                    let weights = NNUE.feature_weights[add as usize].vals.as_ptr().add(offset);
+                    for (j, reg) in regs.iter_mut().enumerate() {
+                        let w = vld1q_s16(weights.add(j * LANES));
+                        *reg = vaddq_s16(*reg, w);
+                    }
+                }
+
+                for &sub in subs {
+                    let weights = NNUE.feature_weights[sub as usize].vals.as_ptr().add(offset);
+                    for (j, reg) in regs.iter_mut().enumerate() {
+                        let w = vld1q_s16(weights.add(j * LANES));
+                        *reg = vsubq_s16(*reg, w);
+                    }
+                }
+
+                let out = self.vals.as_mut_ptr().add(offset);
+                for (j, reg) in regs.iter().enumerate() {
+                    vst1q_s16(out.add(j * LANES), *reg);
+                }
+            }
+        }
+    }
+
+    // Portable fallback for architectures without an explicit SIMD backend.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[inline]
+    pub fn update_multi(&mut self, adds: &[u16], subs: &[u16]) {
+        for &add in adds {
+            let weights = &NNUE.feature_weights[add as usize].vals;
+            for (value, weight) in self.vals.iter_mut().zip(weights.iter()) {
+                *value = value.wrapping_add(*weight);
+            }
+        }
+
+        for &sub in subs {
+            let weights = &NNUE.feature_weights[sub as usize].vals;
+            for (value, weight) in self.vals.iter_mut().zip(weights.iter()) {
+                *value = value.wrapping_sub(*weight);
+            }
+        }
+    }
 }
 
 impl Default for Accumulator {
@@ -187,7 +253,7 @@ impl Default for EvalTable {
     }
 }
 
-#[cfg(not(target_feature = "avx512vnni"))]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx512vnni")))]
 #[inline]
 unsafe fn flatten(acc: &Accumulator, weights: &Accumulator) -> i32 {
     const CHUNK: usize = 16;
@@ -208,13 +274,13 @@ unsafe fn flatten(acc: &Accumulator, weights: &Accumulator) -> i32 {
     horizontal_sum_i32(sum)
 }
 
-#[cfg(not(target_feature = "avx512vnni"))]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx512vnni")))]
 #[inline]
 unsafe fn load_i16s(acc: &Accumulator, start_idx: usize) -> __m256i {
     _mm256_load_si256(acc.vals.as_ptr().add(start_idx).cast())
 }
 
-#[cfg(not(target_feature = "avx512vnni"))]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx512vnni")))]
 #[inline]
 unsafe fn horizontal_sum_i32(sum: __m256i) -> i32 {
     let upper_128 = _mm256_extracti128_si256::<1>(sum);
@@ -228,7 +294,7 @@ unsafe fn horizontal_sum_i32(sum: __m256i) -> i32 {
     _mm_cvtsi128_si32(sum_32)
 }
 
-#[cfg(target_feature = "avx512vnni")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni"))]
 #[inline]
 unsafe fn flatten(acc: &Accumulator, weights: &Accumulator) -> i32 {
     const CHUNK: usize = 32;
@@ -279,4 +345,113 @@ unsafe fn flatten(acc: &Accumulator, weights: &Accumulator) -> i32 {
     let final_sum = _mm512_add_epi32(sum_a, sum_b);
 
     _mm512_reduce_add_epi32(final_sum)
+}
+
+
+// ARM64 NNUE output projection. This deliberately uses baseline NEON only:
+// clamp to [0, QA], perform the same wrapping 16-bit product as AVX2, then
+// accumulate signed 16x16 products into 32-bit lanes.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn flatten(acc: &Accumulator, weights: &Accumulator) -> i32 {
+    const CHUNK: usize = 8;
+    const NUM_ITERS: usize = HL_SIZE / CHUNK;
+
+    let mut sum_lo = vdupq_n_s32(0);
+    let mut sum_hi = vdupq_n_s32(0);
+    let min = vdupq_n_s16(0);
+    let max = vdupq_n_s16(QA as i16);
+    let acc_ptr = acc.vals.as_ptr();
+    let w_ptr = weights.vals.as_ptr();
+
+    for i in 0..NUM_ITERS {
+        let offset = i * CHUNK;
+        let mut v = vld1q_s16(acc_ptr.add(offset));
+        v = vminq_s16(vmaxq_s16(v, min), max);
+        let w = vld1q_s16(w_ptr.add(offset));
+        let product = vmulq_s16(v, w);
+
+        let lo = vmull_s16(vget_low_s16(v), vget_low_s16(product));
+        let hi = vmull_s16(vget_high_s16(v), vget_high_s16(product));
+        sum_lo = vaddq_s32(sum_lo, lo);
+        sum_hi = vaddq_s32(sum_hi, hi);
+    }
+
+    vaddvq_s32(vaddq_s32(sum_lo, sum_hi))
+}
+
+// Portable implementation used on non-x86/non-AArch64 targets and as the
+// reference arithmetic in tests. wrapping_mul mirrors _mm256_mullo_epi16.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline]
+unsafe fn flatten(acc: &Accumulator, weights: &Accumulator) -> i32 {
+    let mut sum = 0i32;
+    for i in 0..HL_SIZE {
+        let value = acc.vals[i].clamp(0, QA as i16);
+        let product = value.wrapping_mul(weights.vals[i]);
+        sum = sum.wrapping_add(i32::from(value) * i32::from(product));
+    }
+    sum
+}
+
+#[cfg(test)]
+mod simd_equivalence_tests {
+    use super::*;
+
+    fn scalar_flatten(acc: &Accumulator, weights: &Accumulator) -> i32 {
+        let mut sum = 0i32;
+        for i in 0..HL_SIZE {
+            let value = acc.vals[i].clamp(0, QA as i16);
+            let product = value.wrapping_mul(weights.vals[i]);
+            sum = sum.wrapping_add(i32::from(value) * i32::from(product));
+        }
+        sum
+    }
+
+    #[test]
+    fn output_projection_matches_scalar_reference() {
+        let mut acc = Accumulator { vals: [0; HL_SIZE] };
+        let mut weights = Accumulator { vals: [0; HL_SIZE] };
+        for i in 0..HL_SIZE {
+            acc.vals[i] = ((i * 37 % 601) as i32 - 150) as i16;
+            weights.vals[i] = ((i * 17 % 33) as i32 - 16) as i16;
+        }
+
+        let expected = scalar_flatten(&acc, &weights);
+        let actual = unsafe { flatten(&acc, &weights) };
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn accumulator_updates_match_wrapping_scalar_reference() {
+        let mut expected = Accumulator { vals: [0; HL_SIZE] };
+        for i in 0..HL_SIZE {
+            expected.vals[i] = ((i * 29 % 65536) as u32 as i32 - 32768) as i16;
+        }
+        let mut actual = expected;
+        let adds = [0u16, 17, 511, 4095];
+        let subs = [3u16, 91, 2048];
+
+        for &index in &adds {
+            for (value, weight) in expected
+                .vals
+                .iter_mut()
+                .zip(NNUE.feature_weights[index as usize].vals.iter())
+            {
+                *value = value.wrapping_add(*weight);
+            }
+        }
+        for &index in &subs {
+            for (value, weight) in expected
+                .vals
+                .iter_mut()
+                .zip(NNUE.feature_weights[index as usize].vals.iter())
+            {
+                *value = value.wrapping_sub(*weight);
+            }
+        }
+
+        actual.update_multi(&adds, &subs);
+        assert_eq!(actual.vals, expected.vals);
+    }
 }
